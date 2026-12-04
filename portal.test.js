@@ -11,7 +11,7 @@ test('el curso protege los roles y conserva el flujo académico', {timeout:20000
   const folder=mkdtempSync(join(tmpdir(),'aula-enfermeria-'));
   const password='Prueba-local-12!';
   const child=spawn(process.execPath,['server.js'],{
-    env:{...process.env,NODE_ENV:'test',APP_ORIGIN:'',HOST:'127.0.0.1',PORT:'0',DATABASE_PATH:join(folder,'test.sqlite'),ADMIN_EMAIL:'admin@example.test',ADMIN_PASSWORD:password},
+    env:{...process.env,NODE_ENV:'test',ENABLE_TEST_PASSWORD_AUTH:'1',GOOGLE_CLIENT_ID:'',GOOGLE_CLIENT_SECRET:'',APP_ORIGIN:'',HOST:'127.0.0.1',PORT:'0',DATABASE_PATH:join(folder,'test.sqlite'),ADMIN_EMAIL:'admin@example.test',ADMIN_PASSWORD:password},
     stdio:['ignore','pipe','inherit']
   });
   const exited=once(child,'exit');

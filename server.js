@@ -5,6 +5,7 @@ import {promisify} from 'node:util';
 import {DatabaseSync} from 'node:sqlite';
 import {mkdirSync,readFileSync} from 'node:fs';
 import {dirname,resolve} from 'node:path';
+import {createGoogle,opaque} from './google.js';
 import {modules as starter} from './course.js';
 import {apply,emptyState,fail,text,view} from './academic.js';
 
@@ -17,6 +18,10 @@ const maxAge=12*60*60;
 const dbPath=process.env.DATABASE_PATH||'data/aula.sqlite';
 const secure=process.env.NODE_ENV==='production';
 const origin=process.env.APP_ORIGIN;
+const localAuth=process.env.NODE_ENV==='test'&&process.env.ENABLE_TEST_PASSWORD_AUTH==='1';
+const googleId=process.env.GOOGLE_CLIENT_ID,googleSecret=process.env.GOOGLE_CLIENT_SECRET;
+if((googleId||googleSecret)&&(!googleId||!googleSecret||!origin))throw Error('Configura GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET y APP_ORIGIN.');
+const google=googleId?createGoogle(googleId,googleSecret,origin):null;
 if(secure&&(!origin||!origin.startsWith('https://')))throw new Error('Configura APP_ORIGIN con el origen HTTPS del portal.');
 mkdirSync(dirname(resolve(dbPath)),{recursive:true});
 const db=new DatabaseSync(dbPath);
@@ -32,12 +37,20 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY, account TEXT NOT NULL REFERENCES accounts(id), expires INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS oauth_flows (
+    token TEXT PRIMARY KEY, state TEXT NOT NULL, nonce TEXT NOT NULL,
+    verifier TEXT NOT NULL, intent TEXT NOT NULL, expires INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS academic (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
 `);
 const run=(sql,...args)=>db.prepare(sql).run(...args);
 const get=(sql,...args)=>db.prepare(sql).get(...args);
 const all=(sql,...args)=>db.prepare(sql).all(...args);
 const stamp=()=>new Date().toISOString();
+if(!all('PRAGMA table_info(accounts)').some(column=>column.name==='google_sub')){
+  db.exec('ALTER TABLE accounts ADD COLUMN google_sub TEXT');
+}
+db.exec("CREATE UNIQUE INDEX IF NOT EXISTS accounts_google_sub ON accounts(google_sub) WHERE google_sub IS NOT NULL");
 async function passwordHash(password){
   const salt=randomBytes(16).toString('hex');
   return `${salt}:${(await scrypt(password,salt,64)).toString('hex')}`;
@@ -49,12 +62,13 @@ async function matches(password,encoded){
 const admin=get("SELECT id FROM accounts WHERE role='admin'");
 if(!admin){
   const email=emailOf(process.env.ADMIN_EMAIL),password=process.env.ADMIN_PASSWORD;
-  if(!validEmail(email)||!validPassword(password))throw new Error('Configura ADMIN_EMAIL y ADMIN_PASSWORD (12 a 128 caracteres) para crear la primera cuenta.');
+  if(!validEmail(email))throw new Error('Configura ADMIN_EMAIL con el correo de Google del administrador.');
+  if(localAuth&&!validPassword(password))throw new Error('La cuenta de prueba requiere ADMIN_PASSWORD.');
   run("INSERT INTO accounts (id,name,email,password,role,requested_role,status,created) VALUES (?,?,?,?,?,?,?,?)",
-    randomUUID(),'Administración académica',email,await passwordHash(password),'admin','admin','approved',stamp());
+    randomUUID(),'Administración académica',email,localAuth?await passwordHash(password):'','admin','admin','approved',stamp());
 }
 run('INSERT OR IGNORE INTO academic VALUES (1,?)',JSON.stringify(emptyState(starter.map(m=>({...m,lessons:m.lessons.map(l=>({...l,start:'14:00',end:'17:00'}))})))));
-const dummyHash=await passwordHash(randomUUID());
+const dummyHash=localAuth?await passwordHash(randomUUID()):null;
 const load=()=>JSON.parse(get('SELECT payload FROM academic WHERE id=1').payload);
 const roster=()=>all("SELECT id,name FROM accounts WHERE role='student' AND status='approved' ORDER BY name,id");
 const requests=()=>all("SELECT id,name,email,requested_role,status,role,created,reviewed FROM accounts WHERE role!='admin' ORDER BY created DESC");
@@ -102,9 +116,76 @@ function send(res,status,result){
   res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});
   res.end(JSON.stringify(result));
 }
+function establishSession(res,id,session){
+  const credential=randomBytes(32).toString('hex');
+  transact(()=>{
+    run('DELETE FROM sessions WHERE expires<=?',Date.now());
+    if(session)run('DELETE FROM sessions WHERE token=?',session);
+    run('INSERT INTO sessions VALUES (?,?,?)',digest(credential),id,Date.now()+maxAge*1000);
+  });
+  res.appendHeader('Set-Cookie',cookie(credential,maxAge));
+}
+function redirect(res,location){
+  res.writeHead(303,{Location:location,'Cache-Control':'no-store'});
+  res.end();
+}
+const flowCookie=(token,age)=>`aula_google=${token}; Path=/auth/google/callback; HttpOnly; SameSite=Lax; Max-Age=${age}${secure||origin?.startsWith('https:')?'; Secure':''}`;
+function resolveGoogleAccount(identity,intent){
+  return transact(()=>{
+    const linked=get('SELECT * FROM accounts WHERE google_sub=?',identity.sub);
+    if(linked)return linked;
+    const existing=get('SELECT * FROM accounts WHERE email=?',identity.email);
+    if(existing){
+      if(existing.google_sub)return null;
+      const status=existing.role==='admin'||existing.status==='rejected'?existing.status:'pending';
+      run('UPDATE accounts SET google_sub=?,password=?,status=? WHERE id=?',identity.sub,'',status,existing.id);
+      return get('SELECT * FROM accounts WHERE id=?',existing.id);
+    }
+    if(intent==='login')return null;
+    const id='ENF-'+randomBytes(5).toString('hex').toUpperCase();
+    run('INSERT INTO accounts (id,name,email,password,role,requested_role,status,created,google_sub) VALUES (?,?,?,?,?,?,?,?,?)',
+      id,identity.name,identity.email,'','student',intent,'pending',stamp(),identity.sub);
+    return get('SELECT * FROM accounts WHERE id=?',id);
+  });
+}
+async function googleRoute(req,res,path,session){
+  if(!google)return redirect(res,'/?auth=unavailable');
+  const params=new URL(req.url,origin).searchParams;
+  if(path==='/auth/google'){
+    limit(req.socket.remoteAddress);
+    const intent=params.get('intent')||'login';
+    if(!['login','student','teacher'].includes(intent))return redirect(res,'/?auth=error');
+    const flow=google.start(intent),token=opaque();
+    transact(()=>{
+      run('DELETE FROM oauth_flows WHERE expires<=?',Date.now());
+      run('INSERT INTO oauth_flows VALUES (?,?,?,?,?,?)',digest(token),flow.state,flow.nonce,flow.verifier,flow.intent,flow.expires);
+    });
+    res.appendHeader('Set-Cookie',flowCookie(token,600));
+    return redirect(res,flow.url.href);
+  }
+  const token=req.headers.cookie?.match(/(?:^|;\s*)aula_google=([A-Za-z0-9_-]{43})(?:;|$)/)?.[1];
+  const state=params.get('state'),code=params.get('code');
+  if(!token||!state)return redirect(res,'/?auth=error');
+  const flow=transact(()=>{
+    const row=get('SELECT * FROM oauth_flows WHERE token=? AND state=? AND expires>?',digest(token),state,Date.now());
+    if(row)run('DELETE FROM oauth_flows WHERE token=?',row.token);
+    return row;
+  });
+  if(!flow)return redirect(res,'/?auth=error');
+  res.appendHeader('Set-Cookie',flowCookie('',0));
+  if(!code)return redirect(res,'/?auth=cancelled');
+  let identity;
+  try{identity=await google.exchange(code,flow);}
+  catch{return redirect(res,'/?auth=invalid');}
+  const target=resolveGoogleAccount(identity,flow.intent);
+  if(!target)return redirect(res,'/?auth=unregistered');
+  if(target.status!=='approved')return redirect(res,'/?auth='+target.status);
+  establishSession(res,target.id,session);
+  return redirect(res,'/');
+}
 export const server=createServer(async(req,res)=>{
   res.setHeader('X-Content-Type-Options','nosniff');
-  res.setHeader('Referrer-Policy','same-origin');
+  res.setHeader('Referrer-Policy','no-referrer');
   res.setHeader('Content-Security-Policy',"default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
   const path=(req.url||'/').split('?')[0];
   try{
@@ -115,8 +196,11 @@ export const server=createServer(async(req,res)=>{
     }
     const token=sessionToken(req);
     const session=token&&digest(token);
-    const a=session&&get("SELECT a.* FROM accounts a JOIN sessions s ON a.id=s.account WHERE s.token=? AND s.expires>? AND a.status='approved'",session,Date.now());
-    if(req.method==='GET'&&path==='/api/state')return send(res,200,a?snapshot(a):{user:null});
+    const candidate=session&&get("SELECT a.* FROM accounts a JOIN sessions s ON a.id=s.account WHERE s.token=? AND s.expires>? AND a.status='approved'",session,Date.now());
+    const a=candidate&&(localAuth||candidate.google_sub)?candidate:null;
+    if(req.method==='GET'&&['/auth/google','/auth/google/callback'].includes(path))return await googleRoute(req,res,path,session);
+    if(req.method==='GET'&&path==='/api/state')return send(res,200,a?snapshot(a):{user:null,googleEnabled:Boolean(google)});
+    if(['/api/register','/api/login'].includes(path)&&!localAuth)fail('El acceso al portal se realiza con Google.',404);
     if(req.method!=='POST')fail('Ruta no disponible.',404);
     if(req.headers.origin!==(origin||`http://${req.headers.host}`))fail('Origen de solicitud inválido.',403);
     if(['/api/register','/api/login'].includes(path))limit(req.socket.remoteAddress);
@@ -135,13 +219,7 @@ export const server=createServer(async(req,res)=>{
       if(!target||!verified)fail('Correo o contraseña incorrectos.',401);
       const fresh=get('SELECT * FROM accounts WHERE id=?',target.id);
       if(fresh.status!=='approved')fail(fresh.status==='pending'?'Tu solicitud está pendiente de aprobación.':'Tu solicitud fue rechazada.',403);
-      const credential=randomBytes(32).toString('hex');
-      transact(()=>{
-        run('DELETE FROM sessions WHERE expires<=?',Date.now());
-        if(session)run('DELETE FROM sessions WHERE token=?',session);
-        run('INSERT INTO sessions VALUES (?,?,?)',digest(credential),fresh.id,Date.now()+maxAge*1000);
-      });
-      res.setHeader('Set-Cookie',cookie(credential,maxAge));
+      establishSession(res,fresh.id,session);
       return send(res,200,snapshot(fresh));
     }
     if(path==='/api/logout'){

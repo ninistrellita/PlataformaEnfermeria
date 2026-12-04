@@ -1,4 +1,5 @@
 const $=s=>document.querySelector(s);
+let googleEnabled=false;
 let data,user,requests=[],modules=[],lessons=[],students=[],page='inicio',detail='',lessonChoice='',registering=false,weekOffset=0;
 const teacherView=()=>user?.role==='teacher';
 const adminView=()=>user?.role==='admin';
@@ -54,13 +55,10 @@ function table(headers,rows){
   return `<div class="table"><table><thead><tr>${headers.map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.map(row=>'<tr>'+row.map(c=>`<td>${c}</td>`).join('')+'</tr>').join('')}</tbody></table></div>`;
 }
 function login(){
-  const fields=input('email','Correo electrónico','email','autocomplete="username" maxlength="254"')+
-    input('password','Contraseña','password',registering?'autocomplete="new-password" minlength="12" maxlength="128"':'autocomplete="current-password" maxlength="128"');
-  const registration=input('name','Nombre completo','text','autocomplete="name" maxlength="100"')+fields+
-    select('role',[['student','Estudiante'],['teacher','Docente']],'Rol solicitado');
+  const link=(intent,label)=>`<a class="btn google-link" href="/auth/google?intent=${intent}">${label}</a>`;
   return `<div class="login"><section class="login-side login-visual">${brand}<div><span class="eyebrow">Fundación IETDH Medical Duarte</span><h1>Aula de Enfermería</h1><p>Consulta las clases y sigue el avance académico del programa.</p></div>${pulse}</section>
-    <main class="login-form"><h2>${registering?'Solicitar acceso':'Iniciar sesión'}</h2><p>${registering?'Administración revisará tu solicitud antes de habilitar el acceso.':'Ingresa con el correo de una cuenta aprobada.'}</p>
-    ${form(registering?'register':'login',(registering?registration:fields)+submit(registering?'Enviar solicitud':'Ingresar'))}
+    <main class="login-form"><h2>${registering?'Solicitar acceso':'Iniciar sesión'}</h2><p>${registering?'Elige el rol que necesitas y selecciona tu cuenta de Google. Administración revisará tu solicitud.':'Selecciona una cuenta de Google aprobada por administración.'}</p>
+    ${googleEnabled?`<div class="stack">${registering?link('student','Solicitar como estudiante con Google')+link('teacher','Solicitar como docente con Google'):link('login','Continuar con Google')}</div>`:'<p>El ingreso con Google está pendiente de configuración.</p>'}
     <div><button class="btn secondary" id="toggle-registration">${registering?'Volver al ingreso':'Solicitar acceso al curso'}</button></div></main></div>`;
 }
 function dashboard(){
@@ -304,6 +302,7 @@ function adminContent(){
 }
 function receive(result){
   user=result.user;
+  if(typeof result.googleEnabled==='boolean')googleEnabled=result.googleEnabled;
   data=result.data;
   requests=result.requests||[];
   modules=data?.modules||[];
@@ -393,17 +392,31 @@ document.addEventListener('submit',async event=>{
   const buttons=[...f.querySelectorAll('button[type=submit],button:not([type])')];
   buttons.forEach(b=>b.disabled=true);
   try{
-    const result=await api(['login','register','review'].includes(action)?action:'action',values);
-    if(action==='register'){registering=false;render();}
-    else{
-      receive(result);
-      if(action==='login')go('inicio');
-      else if(action==='module-delete'||action==='module-save'&&!values.module)go('contenido');
-      else if(action.startsWith('lesson-'))go('contenido',values.module);
-      else render();
-    }
+    const result=await api(action==='review'?'review':'action',values);
+    receive(result);
+    if(action==='module-delete'||action==='module-save'&&!values.module)go('contenido');
+    else if(action.startsWith('lesson-'))go('contenido',values.module);
+    else render();
     if(result.message)notification(result.message);
   }catch(error){notification(error.message);buttons.forEach(b=>b.disabled=false);}
 });
 try{receive(await api('state'));}catch(error){notification(error.message);}
 render();
+const authStatus=new URLSearchParams(location.search).get('auth');
+const authMessage={
+  pending:'Tu solicitud está en la bandeja de administración. Podrás entrar después de que la aprueben.',
+  rejected:'Tu solicitud fue rechazada por administración.',
+  unregistered:'Esta cuenta no tiene acceso. Selecciona Solicitar acceso al curso.',
+  invalid:'No se pudo verificar la cuenta. Usa Gmail o una cuenta institucional de Google Workspace.',
+  cancelled:'Cancelaste el ingreso con Google.',
+  unavailable:'El ingreso con Google está pendiente de configuración.',
+  error:'El intento de inicio de sesión venció. Vuelve a seleccionar tu cuenta.'
+};
+if(Object.hasOwn(authMessage,authStatus)){
+  notification(authMessage[authStatus]);
+  const status=document.createElement('p');
+  status.setAttribute('role','status');
+  status.textContent=authMessage[authStatus];
+  $('.login-form')?.append(status);
+  history.replaceState(null,'',location.pathname);
+}
