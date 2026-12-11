@@ -57,13 +57,9 @@ function table(headers,rows){
 function login(){
   const link=(intent,label)=>`<a class="btn google-link" href="/auth/google?intent=${intent}">${label}</a>`;
   return `<div class="login"><section class="login-side login-visual">${brand}<div><span class="eyebrow">Fundación IETDH Medical Duarte</span><h1>Aula de Enfermería</h1><p>Consulta las clases y sigue el avance académico del programa.</p></div>${pulse}</section>
-    <main class="login-form"><h2>Bienvenido al Aula de Enfermería</h2>
-      <section class="auth-option"><h3>¿Ya tienes acceso?</h3><p>Ingresa con la cuenta de Google que administración aprobó.</p>${link('login','Iniciar sesión con Google')}</section>
-      <section class="auth-option"><h3>¿Aún no tienes acceso?</h3><p>${registering?'Elige el rol que necesitas. Administración revisará tu solicitud.':'Solicita acceso al curso para que administración revise tu cuenta.'}</p>
-        ${registering?`<div class="stack">${link('student','Solicitar como estudiante con Google')}${link('teacher','Solicitar como docente con Google')}</div>`:'<button class="btn secondary" id="toggle-registration">Solicitar acceso al curso</button>'}
-      </section>
-      ${googleEnabled?'':'<p class="auth-status">El acceso con Google aún no está configurado en este servidor.</p>'}
-    </main></div>`;
+    <main class="login-form"><h2>${registering?'Solicitar acceso':'Iniciar sesión'}</h2><p>${registering?'Elige el rol que necesitas y selecciona tu cuenta de Google. Administración revisará tu solicitud.':'Selecciona una cuenta de Google aprobada por administración.'}</p>
+    ${googleEnabled?`<div class="stack">${registering?link('student','Solicitar como estudiante con Google')+link('teacher','Solicitar como docente con Google'):link('login','Continuar con Google')}</div>`:'<p>El ingreso con Google está pendiente de configuración.</p>'}
+    <div><button class="btn secondary" id="toggle-registration">${registering?'Volver al ingreso':'Solicitar acceso al curso'}</button></div></main></div>`;
 }
 function dashboard(){
   if(teacherView())return teacherDashboard();
